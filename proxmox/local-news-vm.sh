@@ -441,6 +441,16 @@ if ! command -v docker >/dev/null 2>&1; then
   systemctl enable --now docker
 fi
 
+# ---- Docker-Downloads entzerren (flaky CDN-Verbindungen) ----
+# Weniger parallele Layer-Downloads = weniger Connection-Resets auf schlechten
+# Strecken. Eine bestehende daemon.json wird nicht angefasst.
+if [ ! -f /etc/docker/daemon.json ]; then
+  mkdir -p /etc/docker
+  printf '{"max-concurrent-downloads": 2}\n' > /etc/docker/daemon.json
+  systemctl restart docker || true
+  log "[INFO] Docker auf max-concurrent-downloads=2 begrenzt (stabilere Pulls)"
+fi
+
 # ---- Repository laden (Tarball vom Host bevorzugt, sonst git/codeload) ----
 if [ ! -f /opt/local-news/docker-compose.yml ]; then
   rm -rf /opt/local-news
@@ -506,6 +516,23 @@ if [ ! -f .env ]; then
   sed -i "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=\${ESC_PW}|" .env
 fi
 
+# ---- Images vorab mit Retries laden ----
+# Ein einzelner Pull-Versuch pro Image scheitert auf flaky Strecken regelmaessig
+# (connection reset beim Layer-Download). Je Image bis zu 10 Versuche mit Pause;
+# bereits geladene Images liegen im Cache und kosten beim systemd-Retry nichts.
+for img in postgres:16-alpine redis:7-alpine python:3.12-slim node:20-alpine nginx:alpine; do
+  pull_try=0
+  until docker pull "\$img"; do
+    pull_try=\$((pull_try+1))
+    if [ "\$pull_try" -ge 10 ]; then
+      log "[ERROR] Image \$img nach 10 Versuchen nicht ladbar (Netz/Docker-Hub-Route pruefen)"
+      exit 1
+    fi
+    log "[WARN] Pull \$img Versuch \$pull_try fehlgeschlagen - warte 20 s ..."
+    sleep 20
+  done
+done
+
 # ---- Stack starten (mit Wiederholungen; Build nur beim ersten Mal) ----
 # --build bei JEDEM Versuch würde auf schwachen Hosts je ~20 Min. verbrennen.
 BUILD_MARKER="/opt/.local-news-image-built"
@@ -515,9 +542,9 @@ if [ ! -f "\$BUILD_MARKER" ]; then
 fi
 ATTEMPT=0
 COMPOSE_OK=no
-until [ \$ATTEMPT -ge 3 ]; do
+until [ \$ATTEMPT -ge 6 ]; do
   ATTEMPT=\$((ATTEMPT+1))
-  log "[INFO] Docker Compose Start – Versuch \$ATTEMPT von 3 (erster Build dauert einige Minuten) ..."
+  log "[INFO] Docker Compose Start – Versuch \$ATTEMPT von 6 (erster Build dauert einige Minuten) ..."
   if docker compose up -d \$BUILD_FLAG && touch "\$BUILD_MARKER"; then
     COMPOSE_OK=yes
     break
@@ -526,21 +553,21 @@ until [ \$ATTEMPT -ge 3 ]; do
   sleep 60
 done
 if [ "\$COMPOSE_OK" != "yes" ]; then
-  log "[ERROR] Docker Compose-Start nach 3 Versuchen fehlgeschlagen"
+  log "[ERROR] Docker Compose-Start nach 6 Versuchen fehlgeschlagen"
   docker compose logs --tail=30 2>/dev/null || true
   exit 1
 fi
 
-# ---- Status + interner Gesundheitstest (3 Min., schwache Hosts brauchen das) ----
+# ---- Status + interner Gesundheitstest (bis 10 Min., schwache Hosts brauchen das) ----
 sleep 15
 docker compose ps
-for i in \$(seq 1 18); do
+for i in \$(seq 1 60); do
   if curl -s -m 3 http://localhost/api/health | grep -q ok; then
     IP=\$(hostname -I | awk '{print \$1}')
     log "[ OK ] Local News Platform läuft: http://\${IP}"
     exit 0
   fi
-  log "[INFO] Warte auf Backend ... (\$i/18)"
+  log "[INFO] Warte auf Backend ... (\$i/60)"
   sleep 10
 done
 log "[WARN] Backend antwortet noch nicht – Details: docker compose logs"
@@ -765,13 +792,13 @@ if [[ "$START_VM" == "yes" ]]; then
   fi
 fi
 # Nicht behaupten, sondern testen: Warten bis /api/health vom Stack antwortet
-# (Docker-Build kann auf kleinen Hosts 15-20 Min dauern). ENTER überspringt.
+# (Docker-Build kann auf kleinen Hosts bis zu ~60 Min dauern). ENTER überspringt.
 if [[ "$START_VM" == "yes" && -n "$VM_IP" ]]; then
-  msg_info "Prüfe Weboberfläche unter http://${VM_IP} – auf kleinen Hosts dauert der Build 15–20 Minuten"
+  msg_info "Prüfe Weboberfläche unter http://${VM_IP} – auf kleinen Hosts dauert der Build bis zu ~60 Minuten"
   WEB_OK=""
   PUSHED="no"
   push_repo_to_vm && PUSHED="yes"
-  for i in $(seq 1 240); do
+  for i in $(seq 1 720); do
     if curl -s -m 3 "http://${VM_IP}/api/health" 2>/dev/null | grep -q '"ok"'; then
       WEB_OK="yes"
       msg_ok "Weboberfläche ist ERREICHBAR: http://${VM_IP}"
