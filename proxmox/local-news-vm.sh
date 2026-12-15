@@ -15,7 +15,7 @@
 #          bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/LokalerNewSender/main/proxmox/local-news-vm.sh)"
 #
 #  Alle Parameter (ENV-Override): VMID, VM_NAME, CORES, RAM, DISK_SIZE,
-#  STORAGE, BRIDGE, VLAN, SSH_USER, SSH_PASSWORD, SSH_KEY, REPO_URL,
+#  STORAGE, CLOUDINIT_STORAGE, BRIDGE, VLAN, SSH_USER, SSH_PASSWORD, SSH_KEY, REPO_URL,
 #  REPO_BRANCH, POSTGRES_PASSWORD, START_VM, INTERACTIVE (auto|yes|no)
 # ============================================================================
 #  Lizenz: MIT
@@ -34,6 +34,7 @@ BRIDGE="${BRIDGE:-vmbr0}"
 VLAN="${VLAN:-}"
 STORAGE="${STORAGE:-}"           # leer = automatisch wählen (interaktiv oder first match)
 SNIPPET_STORAGE="${SNIPPET_STORAGE:-local}"
+CLOUDINIT_STORAGE="${CLOUDINIT_STORAGE:-}"  # leer = VM-Disk-Storage (s.u.)
 DISK_SIZE="${DISK_SIZE:-32G}"    # Test: 32G | MVP-Produktion: 64G+
 DEBIAN_VERSION="${DEBIAN_VERSION:-}"  # leer = "latest" (immer verfügbar)
 SSH_USER="${SSH_USER:-newsadmin}"
@@ -326,8 +327,16 @@ if ! qm resize "$VMID" scsi0 "$DISK_SIZE"; then
   msg_error "Konnte Disk nicht auf ${DISK_SIZE} vergrößern."
 fi
 
+# Cloud-Init-Laufwerk ist ein Disk-Volume und braucht einen Storage mit
+# images-Inhalt. SNIPPET_STORAGE (fuer die cicustom-Snippet-Datei) ist dafuer
+# ungeeignet: 'local' hat oft nur vztmpl/iso/backup/snippets - qm start scheitert
+# dann mit "storage 'local' does not support content-type 'images'".
+# Default daher VM-Disk-Storage $STORAGE (oben bereits auf images geprueft).
+CLOUDINIT_STORAGE="${CLOUDINIT_STORAGE:-$STORAGE}"
+storage_ok "$CLOUDINIT_STORAGE" || msg_error "CLOUDINIT_STORAGE '$CLOUDINIT_STORAGE' ist nicht aktiv oder hat keinen images-Inhalt. Aktive images-Storages: $(echo "$ACTIVE_STORAGES" | tr '\n' ' ')"
+
 qm set "$VMID" \
-  --ide2 "${SNIPPET_STORAGE}:cloudinit" \
+  --ide2 "${CLOUDINIT_STORAGE}:cloudinit" \
   --serial0 socket \
   --vga serial0 \
   --ciuser "$SSH_USER"
